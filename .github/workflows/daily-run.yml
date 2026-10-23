@@ -1,9 +1,9 @@
 name: ArXiv Daily Research
 
 on:
-  # 每天 UTC 16:00 运行 (= 北京时间 00:00，DeepSeek 非高峰)
+  # 每天 UTC 16:05 运行 (≈ 北京时间 00:05，避开整点调度拥塞；微调可重新注册 cron)
   schedule:
-    - cron: '0 16 * * *'
+    - cron: '5 16 * * *'
 
   # 支持手动触发。v4.2 固定回看最近 3 天；更早日期请使用过去日报队列。
   workflow_dispatch:
