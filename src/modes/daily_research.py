@@ -1493,8 +1493,13 @@ class DailyResearchPipeline:
                                 service="ArXiv",
                                 error_detail=error_detail,
                                 suggestion=(
-                                    "系统会在下次运行自动重试失败领域并扩展恢复窗口。"
-                                    "若持续出现 429，可减少 target_domains 中的领域数量。"
+                                    "ArXiv 返回 HTTP 403，常见于 GitHub Actions 共用出口 IP 被临时拦截。"
+                                    "请稍后手动重跑 workflow；若持续失败，可为 arxiv 配置代理或改用自托管 runner。"
+                                    if "403" in error_detail
+                                    else (
+                                        "系统会在下次运行自动重试失败领域并扩展恢复窗口。"
+                                        "若持续出现 429，可减少 target_domains 中的领域数量。"
+                                    )
                                 ),
                             )
                         except Exception as ne:

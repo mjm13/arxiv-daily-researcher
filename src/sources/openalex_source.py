@@ -14,6 +14,7 @@ from typing import Any, List, Dict, Optional
 from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 
 from .base_source import BasePaperSource, PaperMetadata
+from .arxiv_source import install_arxiv_client_user_agent
 from utils.source_registry import OPENALEX_JOURNAL_CATALOG
 
 logger = logging.getLogger(__name__)
@@ -287,7 +288,9 @@ class OpenAlexSource(BasePaperSource):
 
             # 使用 arXiv API 获取论文
             search = arxiv.Search(id_list=[arxiv_id])
-            client = arxiv.Client(page_size=1, delay_seconds=3.0, num_retries=2)
+            client = install_arxiv_client_user_agent(
+                arxiv.Client(page_size=1, delay_seconds=3.0, num_retries=2)
+            )
 
             results = list(client.results(search))
             if not results:

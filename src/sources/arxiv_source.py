@@ -77,6 +77,15 @@ class _ArxivTimeoutError(TimeoutError):
 # 领域重试全部失败后、扫描下一领域前的冷却时间（秒）
 _POST_FAILURE_COOLDOWN_SECONDS = 60
 
+# arxiv.py 2.4.0 每次 GET 都写死 user-agent=arxiv.py/2.3.2，覆盖 Session 头。
+# GitHub Actions 共用出口 IP 上，这个库默认 UA 容易被 arXiv 直接 403。
+_ARXIV_USER_AGENT = (
+    "ArxivDailyResearcher/2.0 "
+    "(https://github.com/yzr278892/arxiv-daily-researcher; yzr278892@gmail.com)"
+)
+_ARXIV_EXPORT_QUERY_URL = "https://export.arxiv.org/api/query?{}"
+_ARXIV_FALLBACK_QUERY_URL = "https://arxiv.org/api/query?{}"
+
 
 class ArxivFetchError(RuntimeError):
     """ArXiv 抓取失败异常。
@@ -135,12 +144,61 @@ class _timeout_guard:
         return False
 
 
+def _http_status(exc: BaseException) -> Optional[int]:
+    """从 arxiv.HTTPError / urllib HTTPError 中取出状态码。"""
+    for attr in ("status", "status_code", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and value > 0:
+            return value
+    match = re.search(r"HTTP(?:Error)?\s+(\d{3})", str(exc))
+    if match:
+        return int(match.group(1))
+    return None
+
+
 def _is_rate_limit_error(exc: BaseException) -> bool:
     """识别 arXiv 限流（429 / Too Many Requests）。"""
-    if getattr(exc, "code", None) == 429:
+    if _http_status(exc) == 429:
         return True
     error_msg = str(exc)
-    return "429" in error_msg or "Too Many Requests" in error_msg
+    return "Too Many Requests" in error_msg
+
+
+def _is_http_forbidden_error(exc: BaseException) -> bool:
+    """识别 arXiv 访问拦截（403）。"""
+    return _http_status(exc) == 403
+
+
+def install_arxiv_client_user_agent(client: arxiv.Client) -> arxiv.Client:
+    """覆盖 arxiv.py 每请求写死的 User-Agent，改为带联系方式的标识。"""
+    session = getattr(client, "_session", None)
+    if session is None or not hasattr(session, "get"):
+        return client
+
+    original_get = session.get
+
+    def get_with_contact_user_agent(url, **kwargs):
+        headers = dict(kwargs.get("headers") or {})
+        headers.pop("user-agent", None)
+        headers["User-Agent"] = _ARXIV_USER_AGENT
+        kwargs["headers"] = headers
+        return original_get(url, **kwargs)
+
+    session.get = get_with_contact_user_agent
+    return client
+
+
+def _apply_forbidden_host_fallback(
+    client: Optional[arxiv.Client], exc: BaseException
+) -> None:
+    """403 后从 export.arxiv.org 切到 arxiv.org，避开被拦的入口。"""
+    if client is None or not _is_http_forbidden_error(exc):
+        return
+    current = getattr(client, "query_url_format", "") or ""
+    if "export.arxiv.org" not in current:
+        return
+    client.query_url_format = _ARXIV_FALLBACK_QUERY_URL
+    logger.warning("[ArXiv] API 返回 403，改用备用入口 https://arxiv.org/api/query 重试")
 
 
 def _retry_after_seconds(exc: BaseException) -> Optional[int]:
@@ -166,12 +224,12 @@ def _arxiv_retry_wait(exc: BaseException, retry_count: int) -> int:
     """按错误类别计算下一次重试前的等待秒数（含 Retry-After 遵从）。
 
     - 超时/一般错误（含 503 服务端错误）：线性 30s×n，封顶 90s
-    - 速率限制：指数 60s×2^(n-1)，封顶 480s
+    - 速率限制 / 403 访问拦截：指数 60s×2^(n-1)，封顶 480s
     - 响应头带 Retry-After 且更长时，优先遵从（封顶 600s）
     """
     if isinstance(exc, _ArxivTimeoutError):
         wait = min(30 * retry_count, 90)
-    elif _is_rate_limit_error(exc):
+    elif _is_rate_limit_error(exc) or _is_http_forbidden_error(exc):
         wait = min(60 * (2 ** (retry_count - 1)), 480)
     else:
         wait = min(30 * retry_count, 90)
@@ -229,7 +287,12 @@ class ArxivSource(BasePaperSource):
         self.announcement_lookback_grace_days = max(
             0, int(announcement_lookback_grace_days)
         )
-        self.client = arxiv.Client(page_size=100, delay_seconds=6.0, num_retries=3)
+        # Application-level retries already cover 403/429/5xx. Library-level
+        # retries on 403 hammer the blocked IP every 6s and can extend the ban.
+        self.client = install_arxiv_client_user_agent(
+            arxiv.Client(page_size=100, delay_seconds=6.0, num_retries=0)
+        )
+        self.client.query_url_format = _ARXIV_EXPORT_QUERY_URL
 
         # 注入代理配置到 arxiv.Client 的内部 requests.Session
         if proxy_dict:
@@ -570,9 +633,12 @@ class ArxivSource(BasePaperSource):
                         domain_receipt["queries"][active_query_kind]["error"] = error_msg[:1000]
                     retry_count += 1
                     if retry_count <= max_retries:
+                        _apply_forbidden_host_fallback(getattr(self, "client", None), e)
                         wait_time = _arxiv_retry_wait(e, retry_count)
                         if isinstance(e, _ArxivTimeoutError):
                             reason = f"抓取超时（{fetch_timeout_seconds}s 无进展）"
+                        elif _is_http_forbidden_error(e):
+                            reason = "遇到 HTTP 403 访问拦截"
                         elif _is_rate_limit_error(e):
                             reason = "遇到速率限制"
                         else:
@@ -783,9 +849,12 @@ class ArxivSource(BasePaperSource):
                 # 退避时长遵从 Retry-After（存在且更长时）。
                 retry_count += 1
                 if retry_count <= max_retries:
+                    _apply_forbidden_host_fallback(getattr(self, "client", None), e)
                     wait_time = _arxiv_retry_wait(e, retry_count)
                     if isinstance(e, _ArxivTimeoutError):
                         reason = f"关键词搜索超时（{fetch_timeout_seconds}s 无进展）"
+                    elif _is_http_forbidden_error(e):
+                        reason = "关键词搜索遇到 HTTP 403 访问拦截"
                     elif _is_rate_limit_error(e):
                         reason = "关键词搜索遇到速率限制"
                     else:
@@ -865,6 +934,7 @@ class ArxivSource(BasePaperSource):
                     last_error = e
                     retry_count += 1
                     if retry_count <= max_retries:
+                        _apply_forbidden_host_fallback(getattr(self, "client", None), e)
                         wait_time = _arxiv_retry_wait(e, retry_count)
                         reason = (
                             f"时间段扫描超时（{fetch_timeout_seconds}s 无进展）"
@@ -925,6 +995,7 @@ class ArxivSource(BasePaperSource):
                     last_error = e
                     retry_count += 1
                     if retry_count <= max_retries:
+                        _apply_forbidden_host_fallback(getattr(self, "client", None), e)
                         wait_time = _arxiv_retry_wait(e, retry_count)
                         logger.warning(
                             f"  按 ID 抓取出错: {e}，{wait_time} 秒后重试 "

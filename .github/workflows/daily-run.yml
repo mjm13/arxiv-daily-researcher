@@ -90,9 +90,13 @@ jobs:
         run: cp configs/config.json runtime/config.json
 
       - name: Run research pipeline
-        run: python main.py
         env:
           PYTHONUNBUFFERED: "1"
+        run: |
+          python main.py && exit 0
+          echo "Research pipeline failed; waiting 5 minutes before one retry"
+          sleep 300
+          python main.py
 
       - name: Upload reports as artifacts
         if: always()

@@ -10,7 +10,13 @@ import arxiv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from sources.arxiv_source import ArxivSource, normalize_arxiv_domains  # noqa: E402
+from sources.arxiv_source import (  # noqa: E402
+    ArxivSource,
+    _ARXIV_FALLBACK_QUERY_URL,
+    _ARXIV_USER_AGENT,
+    _apply_forbidden_host_fallback,
+    normalize_arxiv_domains,
+)
 from sources.search_agent import SearchAgent, SourceScanReceiptError  # noqa: E402
 
 
@@ -583,6 +589,89 @@ class ArxivRetryBackoffTests(unittest.TestCase):
 
         self.assertIsNone(_retry_after_seconds(_http_error(500, "boom")))
         self.assertIsNone(_retry_after_seconds(RuntimeError("no headers")))
+
+    def test_forbidden_is_detected_from_arxiv_httperror(self):
+        from sources.arxiv_source import _is_http_forbidden_error
+
+        forbidden = arxiv.HTTPError("https://export.arxiv.org/api/query", 0, 403)
+        self.assertTrue(_is_http_forbidden_error(forbidden))
+        self.assertTrue(
+            _is_http_forbidden_error(
+                RuntimeError("Page request resulted in HTTP 403 (https://export.arxiv.org/api/query)")
+            )
+        )
+        self.assertFalse(_is_http_forbidden_error(arxiv.HTTPError("https://export.arxiv.org/api/query", 0, 503)))
+        self.assertFalse(_is_http_forbidden_error(_http_error(429, "Too Many Requests")))
+
+    def test_forbidden_backs_off_like_rate_limit(self):
+        from sources.arxiv_source import _arxiv_retry_wait
+
+        exc = arxiv.HTTPError("https://export.arxiv.org/api/query", 0, 403)
+        self.assertEqual(_arxiv_retry_wait(exc, 1), 60)
+        self.assertEqual(_arxiv_retry_wait(exc, 2), 120)
+        self.assertEqual(_arxiv_retry_wait(exc, 3), 240)
+        self.assertEqual(_arxiv_retry_wait(exc, 9), 480)
+
+    def test_forbidden_switches_from_export_to_arxiv_org(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = ArxivSource(Path(temp_dir))
+            self.assertIn("export.arxiv.org", source.client.query_url_format)
+            _apply_forbidden_host_fallback(
+                source.client,
+                arxiv.HTTPError("https://export.arxiv.org/api/query", 0, 403),
+            )
+            self.assertEqual(source.client.query_url_format, _ARXIV_FALLBACK_QUERY_URL)
+            _apply_forbidden_host_fallback(
+                source.client,
+                arxiv.HTTPError("https://arxiv.org/api/query", 1, 403),
+            )
+            self.assertEqual(source.client.query_url_format, _ARXIV_FALLBACK_QUERY_URL)
+
+    def test_forbidden_fallback_skips_missing_client(self):
+        _apply_forbidden_host_fallback(
+            None, arxiv.HTTPError("https://export.arxiv.org/api/query", 0, 403)
+        )
+
+    def test_keyword_search_switches_host_after_403(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch(
+            "sources.arxiv_source.time.sleep"
+        ):
+            source = ArxivSource(Path(temp_dir))
+            calls = {"n": 0}
+
+            def results(_search):
+                calls["n"] += 1
+                if "export.arxiv.org" in source.client.query_url_format:
+                    raise arxiv.HTTPError(
+                        "https://export.arxiv.org/api/query", 0, 403
+                    )
+                return iter([])
+
+            source.client.results = results
+            papers = source.search_by_keywords(
+                keywords=["quantum"],
+                date_from=date(2026, 12, 1),
+                date_to=date(2026, 12, 2),
+            )
+            self.assertEqual(papers, [])
+            self.assertEqual(source.client.query_url_format, _ARXIV_FALLBACK_QUERY_URL)
+            self.assertGreaterEqual(calls["n"], 2)
+
+    def test_client_overrides_hardcoded_arxiv_py_user_agent(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch(
+            "requests.Session.get"
+        ) as mock_get:
+            mock_get.return_value = SimpleNamespace(status_code=200, content=b"")
+            source = ArxivSource(Path(temp_dir))
+            self.assertEqual(source.client.num_retries, 0)
+            source.client._session.get(
+                "https://export.arxiv.org/api/query",
+                headers={"user-agent": "arxiv.py/2.3.2"},
+            )
+            headers = mock_get.call_args.kwargs["headers"]
+
+        self.assertEqual(headers["User-Agent"], _ARXIV_USER_AGENT)
+        self.assertNotIn("user-agent", headers)
 
 
 if __name__ == "__main__":
