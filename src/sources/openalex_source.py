@@ -14,7 +14,11 @@ from typing import Any, List, Dict, Optional
 from tenacity import retry, stop_after_attempt, wait_exponential, before_sleep_log
 
 from .base_source import BasePaperSource, PaperMetadata
-from .arxiv_source import install_arxiv_client_user_agent
+from .arxiv_source import (
+    _is_http_forbidden_error,
+    _is_rate_limit_error,
+    install_arxiv_client_user_agent,
+)
 from utils.source_registry import OPENALEX_JOURNAL_CATALOG
 
 logger = logging.getLogger(__name__)
@@ -23,6 +27,11 @@ logger = logging.getLogger(__name__)
 _OPENALEX_WORK_ID_RE = re.compile(
     r"^(?:https?://openalex\.org/)?(?P<work_id>W[1-9]\d*)$", re.IGNORECASE
 )
+# OpenAlex basic paging only reaches the first 10,000 hits. Cursor paging can
+# go further, but following next_cursor without an API key returns 401 and the
+# first anonymous page may omit next_cursor even when more results exist.
+_OPENALEX_BASIC_PAGE_DEPTH = 10_000
+_OPENALEX_PER_PAGE = 100
 
 
 class OpenAlexFetchError(RuntimeError):
@@ -76,6 +85,8 @@ class OpenAlexSource(BasePaperSource):
         self.max_results = max_results
         self.api_key = api_key
         self.journal_catalog = journal_catalog or OPENALEX_JOURNAL_CATALOG
+        self._arxiv_client = None
+        self._arxiv_enrichment_paused = False
 
         self.session = requests.Session()
         self.session.headers.update(
@@ -127,6 +138,9 @@ class OpenAlexSource(BasePaperSource):
     def can_download_pdf(self) -> bool:
         return False  # OpenAlex 只提供元数据
 
+    def _has_openalex_api_key(self) -> bool:
+        return bool(str(self.api_key or "").strip())
+
     def get_journal_info(self, journal_code: str) -> Optional[Dict]:
         """获取期刊信息"""
         return self.journal_catalog.get(journal_code.lower())
@@ -148,6 +162,7 @@ class OpenAlexSource(BasePaperSource):
         if not self.journals:
             logger.warning("[OpenAlex] 未指定期刊，跳过抓取")
             return []
+        self._arxiv_enrichment_paused = False
 
         # Keep the source safe when it is used directly, rather than only via
         # SearchAgent (which performs the same configuration validation).  In
@@ -174,6 +189,13 @@ class OpenAlexSource(BasePaperSource):
         logger.info(f"[OpenAlex] 开始抓取期刊论文")
         logger.info(f"  目标期刊: {self.journals}")
         logger.info(f"  时间范围: 最近 {days} 天（从 {from_date}）")
+        if self._has_openalex_api_key():
+            logger.info("  分页方式: cursor（已配置 API Key）")
+        else:
+            logger.info(
+                "  分页方式: 基本 page（未配置 OPENALEX_API_KEY；"
+                "匿名 cursor 续页会 401 或缺少 next_cursor）"
+            )
 
         for journal_code in self.journals:
             journal_info = self.get_journal_info(journal_code)
@@ -226,6 +248,7 @@ class OpenAlexSource(BasePaperSource):
             raise ValueError("OpenAlex 历史范围必须是 date")
         if date_from > date_to:
             raise ValueError("OpenAlex 历史范围起始日期不能晚于结束日期")
+        self._arxiv_enrichment_paused = False
 
         selected = list(journals) if journals is not None else list(self.journals)
         if not selected:
@@ -283,14 +306,15 @@ class OpenAlexSource(BasePaperSource):
         返回:
             Optional[PaperMetadata]: 论文元数据，失败时返回 None
         """
+        if self._arxiv_enrichment_paused:
+            return None
+
         try:
             import arxiv
 
             # 使用 arXiv API 获取论文
             search = arxiv.Search(id_list=[arxiv_id])
-            client = install_arxiv_client_user_agent(
-                arxiv.Client(page_size=1, delay_seconds=3.0, num_retries=2)
-            )
+            client = self._get_arxiv_client()
 
             results = list(client.results(search))
             if not results:
@@ -327,8 +351,25 @@ class OpenAlexSource(BasePaperSource):
             return metadata
 
         except Exception as e:
-            logger.warning(f"    ⚠️  从 arXiv 获取论文失败 ({arxiv_id}): {e}")
+            if _is_rate_limit_error(e) or _is_http_forbidden_error(e):
+                self._arxiv_enrichment_paused = True
+                logger.warning(
+                    "    ⚠️  arXiv 增强遇到 %s，后续期刊论文改用 OpenAlex 元数据",
+                    e,
+                )
+            else:
+                logger.warning(f"    ⚠️  从 arXiv 获取论文失败 ({arxiv_id}): {e}")
             return None
+
+    def _get_arxiv_client(self):
+        """Reuse one arXiv client so ID lookups share the 6s polite delay."""
+        if self._arxiv_client is None:
+            import arxiv
+
+            self._arxiv_client = install_arxiv_client_user_agent(
+                arxiv.Client(page_size=1, delay_seconds=6.0, num_retries=0)
+            )
+        return self._arxiv_client
 
     def _has_legacy_arxiv_history(self, arxiv_id: str) -> bool:
         """Recognize pre-v3.3 journal history written with an arXiv ID.
@@ -456,30 +497,39 @@ class OpenAlexSource(BasePaperSource):
         # is not a result budget: a quiet day can have hundreds of papers and
         # truncating at a user-facing display limit silently loses them.
         #
-        # OpenAlex supports offset paging only up to a finite depth.  Cursor
-        # paging is therefore required here: a busy journal or a wider retry
-        # window must not silently stop at that API limit.
+        # Cursor paging can walk past 10,000 hits, but OpenAlex now requires an
+        # API key to follow ``next_cursor``.  Anonymous runs therefore use
+        # basic ``page`` paging, which still covers a 7-day journal window.
         page = 0
-        per_page = 100  # OpenAlex documented per-page maximum
+        per_page = _OPENALEX_PER_PAGE
         api_total = 0
         cursor = "*"
         seen_cursors = set()
+        use_cursor = self._has_openalex_api_key()
 
         while True:
-            if cursor in seen_cursors:
-                raise OpenAlexFetchError("OpenAlex 分页 cursor 重复，无法确认抓取完整性")
-            seen_cursors.add(cursor)
             page += 1
+            if use_cursor:
+                if cursor in seen_cursors:
+                    raise OpenAlexFetchError("OpenAlex 分页 cursor 重复，无法确认抓取完整性")
+                seen_cursors.add(cursor)
+            elif page * per_page > _OPENALEX_BASIC_PAGE_DEPTH:
+                raise OpenAlexFetchError(
+                    "OpenAlex 基本分页超过 10000 条上限；请配置 OPENALEX_API_KEY 使用 cursor 分页"
+                )
             date_filter = f"from_publication_date:{from_date}"
             if to_date:
                 date_filter += f",to_publication_date:{to_date}"
             params = {
                 "filter": f"primary_location.source.issn:{issn_filter},{date_filter}",
                 "per-page": per_page,
-                "cursor": cursor,
                 "sort": "publication_date:desc",
                 "select": "id,doi,title,authorships,abstract_inverted_index,publication_date,primary_location,open_access,locations,best_oa_location,ids",
             }
+            if use_cursor:
+                params["cursor"] = cursor
+            else:
+                params["page"] = page
             params.update(base_params)
 
             logger.debug(f"  正在获取第 {page} 页...")
@@ -684,20 +734,43 @@ class OpenAlexSource(BasePaperSource):
                 )
                 papers.append(metadata)
 
-            # A short page is the normal terminal signal.  A full cursor page
-            # must contain a usable continuation token.  Treating a missing
-            # token as an ordinary end would turn an API/proxy truncation into
-            # a plausible-looking, but incomplete, daily report.
+            # A short page is the normal terminal signal.
             if len(results) < per_page:
                 break
 
+            if not use_cursor:
+                continue
+
+            # A full cursor page must prove there is another page, or that
+            # this page already contains every matching work.  A missing
+            # token without a matching meta.count would otherwise turn an
+            # API/proxy truncation into a plausible-looking incomplete report.
             meta = data.get("meta")
             next_cursor = meta.get("next_cursor") if isinstance(meta, dict) else None
-            if not isinstance(next_cursor, str) or not next_cursor.strip():
-                raise OpenAlexFetchError(
-                    f"OpenAlex 第 {page} 页已满但未返回有效 next_cursor"
+            if isinstance(next_cursor, str) and next_cursor.strip():
+                cursor = next_cursor.strip()
+                continue
+            count = meta.get("count") if isinstance(meta, dict) else None
+            if (
+                isinstance(count, int)
+                and not isinstance(count, bool)
+                and api_total >= count
+            ):
+                logger.info(
+                    "  第 %s 页已满且 meta.count=%s，确认无后续页",
+                    page,
+                    count,
                 )
-            cursor = next_cursor.strip()
+                break
+            count_note = (
+                f"，meta.count={count!r}"
+                if isinstance(meta, dict)
+                else "，响应缺少 meta"
+            )
+            raise OpenAlexFetchError(
+                f"OpenAlex 第 {page} 页已满但未返回有效 next_cursor{count_note}。"
+                "匿名访问只能读取 cursor 第一页时，请配置 OPENALEX_API_KEY。"
+            )
 
         logger.info(f"  共获取 {len(papers)} 篇论文（API 返回 {api_total} 条，分 {page} 页）")
         return papers

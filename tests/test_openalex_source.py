@@ -66,7 +66,9 @@ class OpenAlexFetchTests(unittest.TestCase):
             self.fail(f"unexpected cursor: {params['cursor']}")
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            source = OpenAlexSource(Path(temp_dir), journals=["prl"], max_results=1)
+            source = OpenAlexSource(
+                Path(temp_dir), journals=["prl"], max_results=1, api_key="test-key"
+            )
             source._api_request = fake_api_request
             papers = source.fetch_papers(days=1)
 
@@ -75,12 +77,75 @@ class OpenAlexFetchTests(unittest.TestCase):
         self.assertTrue(all(request["per-page"] == 100 for request in requests))
         self.assertTrue(all("page" not in request for request in requests))
 
-    def test_missing_continuation_on_full_page_fails_closed(self):
+    def test_anonymous_requests_use_basic_paging_past_the_first_page(self):
+        first_page = [_work(index) for index in range(100)]
+        second_page = [_work(index) for index in range(100, 101)]
+        requests = []
+
+        def fake_api_request(_url, params):
+            requests.append(params.copy())
+            page = params.get("page")
+            if page == 1:
+                return {"results": first_page, "meta": {"count": 101}}
+            if page == 2:
+                return {"results": second_page, "meta": {"count": 101}}
+            self.fail(f"unexpected page: {params}")
+
         with tempfile.TemporaryDirectory() as temp_dir:
             source = OpenAlexSource(Path(temp_dir), journals=["prl"])
+            source._api_request = fake_api_request
+            papers = source.fetch_papers(days=1)
+
+        self.assertEqual(len(papers), 101)
+        self.assertEqual([request["page"] for request in requests], [1, 2])
+        self.assertTrue(all("cursor" not in request for request in requests))
+
+    def test_missing_continuation_on_full_page_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = OpenAlexSource(
+                Path(temp_dir), journals=["prl"], api_key="test-key"
+            )
             source._api_request = lambda _url, _params: {"results": [_work(i) for i in range(100)]}
             with self.assertRaisesRegex(OpenAlexFetchError, "next_cursor"):
                 source.fetch_papers(days=1)
+
+    def test_cursor_full_last_page_completes_when_count_matches(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = OpenAlexSource(
+                Path(temp_dir), journals=["prl"], api_key="test-key"
+            )
+            source._api_request = lambda _url, _params: {
+                "results": [_work(i) for i in range(100)],
+                "meta": {"count": 100, "next_cursor": None},
+            }
+            papers = source.fetch_papers(days=1)
+        self.assertEqual(len(papers), 100)
+
+    def test_arxiv_enrichment_pauses_after_rate_limit(self):
+        import arxiv
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = OpenAlexSource(Path(temp_dir), journals=["prl"])
+            source._arxiv_client = SimpleNamespace(
+                results=lambda _search: (_ for _ in ()).throw(
+                    arxiv.HTTPError("https://export.arxiv.org/api/query", 0, 429)
+                )
+            )
+            self.assertIsNone(
+                source._fetch_from_arxiv("2604.20546", "prl", "PRL", "10.1/x")
+            )
+            self.assertTrue(source._arxiv_enrichment_paused)
+            calls = {"n": 0}
+
+            def should_not_run(_search):
+                calls["n"] += 1
+                raise AssertionError("should not hit arXiv after pause")
+
+            source._arxiv_client = SimpleNamespace(results=should_not_run)
+            self.assertIsNone(
+                source._fetch_from_arxiv("2607.15158", "prl", "PRL", "10.1/y")
+            )
+            self.assertEqual(calls["n"], 0)
 
     def test_api_key_uses_authorization_header_not_query_parameter(self):
         requests = []
